@@ -2362,12 +2362,15 @@ func stripOneWrapperCandidates(prog string, args []callWord) (out [][]callWord, 
 	}
 	seenIdx := map[int]bool{}
 	// A walk is identified by its start position and, for screen, the
-	// remote-control mode in force there: -X and -Q only set a mode
-	// and option parsing continues after them, so the same position
-	// can be reached with different modes on ambiguous branches.
+	// remote-control mode and session-selector state in force there:
+	// -X and -Q only set a mode and option parsing continues after
+	// them, and -S only consumes a value while no selector is set,
+	// so the same position can be reached with different state on
+	// ambiguous branches.
 	type walkKey struct {
-		i      int
-		remote byte
+		i        int
+		remote   byte
+		selector bool
 	}
 	visited := map[walkKey]bool{}
 	// addCandidateKey records a wrapped-command candidate,
@@ -2392,12 +2395,12 @@ func stripOneWrapperCandidates(prog string, args []callWord) (out [][]callWord, 
 	addCandidate := func(cand []callWord) {
 		addCandidateKey(cand, len(args)-len(cand))
 	}
-	var walk func(i int, remote byte)
-	walk = func(i int, remote byte) {
-		if visited[walkKey{i, remote}] {
+	var walk func(i int, remote byte, selector bool)
+	walk = func(i int, remote byte, selector bool) {
+		if visited[walkKey{i, remote, selector}] {
 			return
 		}
-		visited[walkKey{i, remote}] = true
+		visited[walkKey{i, remote, selector}] = true
 		if len(out) >= argvMaxWrapperCandidates {
 			truncated = true
 			return
@@ -2448,9 +2451,9 @@ func stripOneWrapperCandidates(prog string, args []callWord) (out [][]callWord, 
 					continue
 				}
 				// Unknown long option without "=": try both 0-arg and 1-arg.
-				walk(i+1, remote)
+				walk(i+1, remote, selector)
 				if i+1 < len(args) {
-					walk(i+2, remote)
+					walk(i+2, remote, selector)
 				}
 				return
 			}
@@ -2485,7 +2488,10 @@ func stripOneWrapperCandidates(prog string, args []callWord) (out [][]callWord, 
 				i++
 				continue
 			}
-			consumedNext := false
+			// consumed counts the words after this token taken as
+			// option values: screen's next-word flags can each take
+			// one inside a single cluster, so a bool is not enough.
+			consumed := 0
 			ambiguousNext := false
 			unknownNext := false
 			for j := 0; j < len(flags); j++ {
@@ -2528,8 +2534,13 @@ func stripOneWrapperCandidates(prog string, args []callWord) (out [][]callWord, 
 						// an attached value, and the rest of
 						// the cluster still parses: -rXls
 						// reaches the listing mode instead
-						// of swallowing it.
-						ambiguousNext = true
+						// of swallowing it. The operand is
+						// only read while no session selector
+						// is set, the same state that gates
+						// -S below.
+						if !selector {
+							ambiguousNext = true
+						}
 					} else if j+1 < len(flags) {
 						// Attached value (e.g. -l5) consumes the rest of this token.
 						j = len(flags)
@@ -2539,21 +2550,33 @@ func stripOneWrapperCandidates(prog string, args []callWord) (out [][]callWord, 
 						ambiguousNext = true
 					}
 				case strings.IndexByte(spec.shortArg, ch) >= 0:
-					// Screen takes -t's title from the next
-					// word even when flag letters follow t in
-					// this token, and those letters still
-					// parse: -tX sets remote mode, and the
-					// letters in -ttitle are flags, so the
-					// word after it is the title. The other
-					// screen shortArg flags keep the attached
-					// form.
-					if j+1 < len(flags) && !(prog == "screen" && ch == 't') {
+					// Screen reads the values of h, s, S, T and
+					// t from the next word even when flag
+					// letters follow them in this token, and
+					// those letters still parse: -tX sets
+					// remote mode, -SX names the session and
+					// then sets it, and the letters in
+					// -ttitle are flags, so the word after it
+					// is the title. Each such flag consumes
+					// its own word. c, e and p keep the
+					// attached form. S is the exception once
+					// a session selector is set: it then
+					// consumes nothing at all, so in
+					// -S work -S rm the rm is the command.
+					nextWord := prog == "screen" && strings.IndexByte("hsSTt", ch) >= 0
+					if nextWord && ch == 'S' && selector {
+						continue
+					}
+					if j+1 < len(flags) && !nextWord {
 						j = len(flags)
 					} else {
-						if i+1 >= len(args) {
+						if i+1+consumed >= len(args) {
 							return
 						}
-						consumedNext = true
+						consumed++
+						if nextWord && ch == 'S' {
+							selector = true
+						}
 					}
 				default:
 					// Unknown short flag on a known wrapper: try both 0-arg and 1-arg.
@@ -2562,27 +2585,25 @@ func stripOneWrapperCandidates(prog string, args []callWord) (out [][]callWord, 
 				}
 			}
 			if unknownNext {
-				walk(i+1, remote)
-				if i+1 < len(args) {
-					walk(i+2, remote)
+				walk(i+1+consumed, remote, selector)
+				if i+1+consumed < len(args) {
+					walk(i+2+consumed, remote, selector)
 				}
 				return
 			}
-			if ambiguousNext && !consumedNext {
+			if ambiguousNext {
 				// Interpretation 1: no-arg.
-				walk(i+1, remote)
+				walk(i+1+consumed, remote, selector)
 				// Interpretation 2: consumes next token as optional value
-				// (e.g. xargs -l 5 nmap, watch -d permanent nmap).
-				if i+1 < len(args) && optAmbMayConsume(prog, args[i+1]) {
-					walk(i+2, remote)
+				// (e.g. xargs -l 5 nmap, watch -d permanent nmap). For
+				// screen that operand is the session selector, so a
+				// later -S on this branch consumes nothing.
+				if i+1+consumed < len(args) && optAmbMayConsume(prog, args[i+1+consumed]) {
+					walk(i+2+consumed, remote, selector || prog == "screen")
 				}
 				return
 			}
-			if consumedNext {
-				i += 2
-			} else {
-				i++
-			}
+			i += 1 + consumed
 		}
 
 		if prog == "screen" && remote != 0 {
@@ -2630,7 +2651,7 @@ func stripOneWrapperCandidates(prog string, args []callWord) (out [][]callWord, 
 		}
 		addCandidate(args[i:])
 	}
-	walk(0, 0)
+	walk(0, 0, false)
 	return out, truncated
 }
 
@@ -2769,14 +2790,15 @@ func screenInternalCandidates(operands []callWord, start int, add func(cand []ca
 // of the internal screen command: it truncates s at its final colon
 // and reports the truncated word plus whether screen consumes it as a
 // window number (digits, optionally followed by :title in the word as
-// written). The truncation stands either way, so a non-numeric result
-// is the command screen runs.
+// written). Screen's IsNum also accepts the empty string, so a
+// :title operand is window zero. The truncation stands either way,
+// so a non-numeric result is the command screen runs.
 func screenWindowOperand(s string) (processed string, isWindow bool) {
 	processed = s
 	if idx := strings.LastIndexByte(s, ':'); idx >= 0 {
 		processed = s[:idx]
 	}
-	return processed, isAllDigits(processed)
+	return processed, processed == "" || isAllDigits(processed)
 }
 
 func optAmbMayConsume(prog string, next callWord) bool {
