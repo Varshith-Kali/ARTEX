@@ -107,6 +107,13 @@ func TestArgvDenyRuleUnwrapsSimpleLaunchers(t *testing.T) {
 		// c, e and p keep their attached values, unlike h/s/S/T/t.
 		`screen -cconfig rm -rf /tmp/x`,
 		`screen -pwin rm -rf /tmp/x`,
+		`screen -S work rm -rf /tmp/x`,
+		// r reads its operand in cluster order: work is the session,
+		// -Q is the title t takes next, and exec still launches rm.
+		`screen -X -rt work -Q exec rm -rf /tmp/x`,
+		// A runtime-chosen control word may be exec, so the plain
+		// operand form still matches rm outright.
+		`screen -X "$mode" rm -rf /tmp/x`,
 	} {
 		dec, ok := matchSingleArgvRule("deny", `["rm"]`, "Bash", bashInput(cmd))
 		if !ok || dec.Action != "deny" {
@@ -174,9 +181,27 @@ func TestArgvDenyRuleUnwrapsSimpleLaunchers(t *testing.T) {
 		`screen -S rm printf ok`,
 		// A :title window operand makes printf the command.
 		`screen -X screen :title printf rm`,
+		// r takes work in cluster order, so S consumes nothing and
+		// echo is the internal command: exec rm never launches.
+		`screen -X -rS work echo exec rm`,
+		// With no selector set, r takes rm as the session name and
+		// no internal command follows.
+		`screen -X -r rm`,
 	} {
 		if dec, ok := matchSingleArgvRule("deny", `["rm"]`, "Bash", bashInput(cmd)); ok {
 			t.Errorf("deny rm on %q: got %s, want no match", cmd, dec.Action)
+		}
+	}
+	// A runtime-chosen control word may be screen or exec, and the
+	// window-number and fdpat rewrites cannot run on the raw operands,
+	// so these report a possible match instead of no match.
+	for _, cmd := range []string{
+		`screen -X "$mode" :title rm -rf /x`,
+		`screen -X "$mode" ::: rm`,
+	} {
+		dec, ok := matchSingleArgvRule("deny", `["rm"]`, "Bash", bashInput(cmd))
+		if !ok || dec.Action != "ask" || dec.TimeoutAction != "deny" {
+			t.Errorf("deny rm on %q: got (%s, %v, timeout %q), want possible ask", cmd, dec.Action, ok, dec.TimeoutAction)
 		}
 	}
 	// screen runs its arguments as a command like tmux does, so an argv

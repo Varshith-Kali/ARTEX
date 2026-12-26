@@ -2534,12 +2534,19 @@ func stripOneWrapperCandidates(prog string, args []callWord) (out [][]callWord, 
 						// an attached value, and the rest of
 						// the cluster still parses: -rXls
 						// reaches the listing mode instead
-						// of swallowing it. The operand is
-						// only read while no session selector
-						// is set, the same state that gates
-						// -S below.
-						if !selector {
-							ambiguousNext = true
+						// of swallowing it. Screen reads the
+						// operand here, in cluster order, only
+						// while no session selector is set and
+						// the next word does not start with '-':
+						// deferring it past later flags assigns
+						// the wrong words, so in -rt work -Q
+						// work is the session and -Q the title,
+						// and in -rS work the S then consumes
+						// nothing. The selector state set here
+						// is the same state that gates -S below.
+						if !selector && i+1+consumed < len(args) && optAmbMayConsume(prog, args[i+1+consumed]) {
+							consumed++
+							selector = true
 						}
 					} else if j+1 < len(flags) {
 						// Attached value (e.g. -l5) consumes the rest of this token.
@@ -2595,11 +2602,11 @@ func stripOneWrapperCandidates(prog string, args []callWord) (out [][]callWord, 
 				// Interpretation 1: no-arg.
 				walk(i+1+consumed, remote, selector)
 				// Interpretation 2: consumes next token as optional value
-				// (e.g. xargs -l 5 nmap, watch -d permanent nmap). For
-				// screen that operand is the session selector, so a
-				// later -S on this branch consumes nothing.
+				// (e.g. xargs -l 5 nmap, watch -d permanent nmap).
+				// Screen never reaches here: its r and x operands are
+				// read in cluster order above.
 				if i+1+consumed < len(args) && optAmbMayConsume(prog, args[i+1+consumed]) {
-					walk(i+2+consumed, remote, selector || prog == "screen")
+					walk(i+2+consumed, remote, selector)
 				}
 				return
 			}
@@ -2621,7 +2628,13 @@ func stripOneWrapperCandidates(prog string, args []callWord) (out [][]callWord, 
 			operands := args[i+1:]
 			if !control.Literal {
 				// Built at run time: it may be exec or
-				// screen, so keep the operands.
+				// screen, so keep the raw operands for the
+				// plain exec form. The window-number and
+				// exec fdpat rewrites cannot run without
+				// knowing which command it is, so mark the
+				// argv unresolved and let the caller see a
+				// possible match.
+				truncated = true
 				addCandidate(operands)
 				return
 			}
