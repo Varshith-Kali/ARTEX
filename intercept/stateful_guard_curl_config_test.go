@@ -265,6 +265,16 @@ func TestWgetConfigTextMutating(t *testing.T) {
 		{`wget -O --config https://target.lab.local/; echo done`, false},
 		{`wget -O x; wget https://target.lab.local/`, false},
 		{`wget -O"$OUT" -- --config=cfg https://target.lab.local/api`, true},
+		// A wget word after an unconsumed -- is an operand, not a new
+		// command candidate, so its --config is an operand too. A --
+		// consumed as an option value does not end the options.
+		{`wget -- wget --config cfg https://target.lab.local/`, false},
+		{`wget -- x wget --config cfg https://target.lab.local/`, false},
+		{`wget -O -- wget --config cfg https://target.lab.local/api`, true},
+		{`wget --header -- wget --config cfg https://target.lab.local/api`, true},
+		// An ordinary assignment holding a read-only command stays
+		// read-only.
+		{`CMD='wget -e robots=off https://target.lab.local/'`, false},
 	}
 	for _, c := range cases {
 		if got := wgetConfigTextMutating(c.text); got != c.mutating {
@@ -289,6 +299,36 @@ func TestWgetConfigTextMutatingRepeatedWgetWords(t *testing.T) {
 	// suffix copy and rescan per wget word allocates per word pair.
 	if allocs > 3*2000 {
 		t.Fatalf("wgetConfigTextMutating on 2000 wget words allocated %.0f times, want one shared segment scan", allocs)
+	}
+}
+
+// Nested assignments are read only to a small depth: a token such as
+// a=a=...=wget would otherwise retokenize a suffix one name= shorter at
+// each level, quadratic in the token length. Past the bound the text
+// fails closed.
+func TestWgetConfigTextMutatingDeepNestedAssignment(t *testing.T) {
+	text := strings.Repeat("a=", 64) + "wget"
+	if !wgetConfigTextMutating(text) {
+		t.Fatal("deeply nested assignment classified read-only, want fail closed")
+	}
+}
+
+// A long --expand-expand- chain is an operand after -- and stays
+// read-only, and repeated expand- prefixes still resolve to the plain
+// option when they are options.
+func TestWgetConfigTextMutatingLongExpandChain(t *testing.T) {
+	chain := "--" + strings.Repeat("expand-", 2000) + "request"
+	if wgetConfigTextMutating("wget -- " + chain + " https://target.lab.local/") {
+		t.Fatal("long expand chain after -- classified mutating")
+	}
+	if !longOptionTakesValue(curlOptions, strings.Repeat("expand-", 2000)+"request") {
+		t.Fatal("repeated expand- prefixes no longer resolve to request")
+	}
+	if !longOptionTakesValue(curlOptions, strings.Repeat("expand-", 2000)+"data") {
+		t.Fatal("repeated expand- prefixes no longer resolve to data")
+	}
+	if longOptionTakesValue(wgetOptions, strings.Repeat("expand-", 2000)+"quiet") {
+		t.Fatal("repeated expand- prefixes resolved a flag as a value option")
 	}
 }
 

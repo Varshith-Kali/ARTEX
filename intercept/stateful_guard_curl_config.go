@@ -100,15 +100,46 @@ func methodValueMutating(value string, known bool) bool {
 // one. curl --expand- forms take the same value as the plain option, and
 // --variable and wget --config are value options the tables do not list.
 func longOptionTakesValue(opts commandOptionSet, name string) bool {
-	if opts.longArgs[name] || opts.longData[name] || name == "variable" || name == "config" {
-		return true
+	// A word can carry a long --expand-expand- chain, and hashing
+	// each successively shorter name in the option tables would be
+	// quadratic in its length. Strip the prefixes in a loop and only
+	// consult the tables once the name is no longer than the longest
+	// table entry, which no exact or abbreviated match can exceed.
+	longest := len("variable")
+	for _, table := range []map[string]bool{opts.longFlags, opts.longArgs, opts.longData} {
+		for full := range table {
+			if len(full) > longest {
+				longest = len(full)
+			}
+		}
 	}
-	if opts.longFlags[name] {
-		return false
+	for {
+		if len(name) <= longest {
+			if opts.longArgs[name] || opts.longData[name] || name == "variable" || name == "config" {
+				return true
+			}
+			if opts.longFlags[name] {
+				return false
+			}
+		}
+		base, ok := strings.CutPrefix(name, "expand-")
+		if !ok {
+			break
+		}
+		if base == "request" {
+			return true
+		}
+		if len(name) <= longest && abbreviatedLongOptionTakesValue(opts, name) {
+			return true
+		}
+		name = base
 	}
-	if base, ok := strings.CutPrefix(name, "expand-"); ok {
-		return longOptionTakesValue(opts, base) || base == "request"
-	}
+	return abbreviatedLongOptionTakesValue(opts, name)
+}
+
+// abbreviatedLongOptionTakesValue reports whether name abbreviates a
+// long option and every option it could abbreviate takes a value.
+func abbreviatedLongOptionTakesValue(opts commandOptionSet, name string) bool {
 	matched, takesValue := false, true
 	for _, table := range []map[string]bool{opts.longFlags, opts.longArgs, opts.longData} {
 		for full := range table {
@@ -441,7 +472,23 @@ func configFileTextMutating(text string) bool {
 // option-value rules the argv scanner applies. Copying and rescanning
 // the suffix after each wget word would be quadratic on script text
 // such as print("wget wget ...").
+//
+// Assignment values are read as command text of their own only to a
+// small depth (maxAssignmentNesting). A token such as a=a=...=wget
+// would otherwise retokenize a suffix one name= shorter at each
+// level, quadratic in the token length; past the bound the text
+// fails closed. Ordinary assignments (CMD='wget -e robots=off URL')
+// sit far inside it.
+const maxAssignmentNesting = 8
+
 func wgetConfigTextMutating(text string) bool {
+	return wgetConfigTextMutatingDepth(text, 0)
+}
+
+func wgetConfigTextMutatingDepth(text string, depth int) bool {
+	if depth > maxAssignmentNesting {
+		return true
+	}
 	tokens := tokenizeCommandText(text)
 	for start := 0; start < len(tokens); {
 		if tokens[start].sep {
@@ -461,7 +508,7 @@ func wgetConfigTextMutating(text string) bool {
 			// A command held in an assignment (CMD='wget -e ...')
 			// is one quoted value token; read its right-hand side
 			// as command text of its own.
-			if rhs, ok := assignmentTextValue(tok.full); ok && strings.Contains(rhs, "wget") && wgetConfigTextMutating(rhs) {
+			if rhs, ok := assignmentTextValue(tok.full); ok && strings.Contains(rhs, "wget") && wgetConfigTextMutatingDepth(rhs, depth+1) {
 				return true
 			}
 			prog := strings.TrimSuffix(path.Base(strings.TrimRight(tok.word.Value, ",:")), ".exe")
@@ -477,12 +524,15 @@ func wgetConfigTextMutating(text string) bool {
 		// continuation past the last word (a value option at the
 		// end consuming a word that is not there).
 		reachable := make([]bool, len(words)+2)
+		steps := make([][2]int, len(words))
 		for i := len(words) - 1; i >= 0; i-- {
+			steps[i] = [2]int{-1, -1}
 			mutating, next := wgetOptionStep(words, i)
 			if mutating {
 				reachable[i] = true
 				continue
 			}
+			copy(steps[i][:], next)
 			for _, n := range next {
 				if reachable[n] {
 					reachable[i] = true
@@ -490,8 +540,32 @@ func wgetConfigTextMutating(text string) bool {
 				}
 			}
 		}
+		// A wget word after an unconsumed -- is an operand of the
+		// first wget, not a new command, so it is not a candidate:
+		// in wget -- wget --config cfg the --config is an operand
+		// too. A -- consumed as an option value (wget -O -- wget
+		// --config cfg) ends nothing. Walk the positions the scan
+		// from the first candidate can reach as option positions;
+		// a later wget word is a candidate only when the scan
+		// reaches it, which a consumed -- allows and an unconsumed
+		// one does not. Adjacency alone decides nothing.
+		live := make([]bool, len(words)+2)
+		stack := []int{candidates[0] + 1}
+		for len(stack) > 0 {
+			i := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if i >= len(words) || live[i] {
+				continue
+			}
+			live[i] = true
+			for _, n := range steps[i] {
+				if n >= 0 {
+					stack = append(stack, n)
+				}
+			}
+		}
 		for _, i := range candidates {
-			if reachable[i+1] {
+			if (i == candidates[0] || live[i]) && reachable[i+1] {
 				return true
 			}
 		}
