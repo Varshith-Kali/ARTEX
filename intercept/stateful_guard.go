@@ -1768,7 +1768,7 @@ func textMatchesMutatingHTTP(text string) bool {
 		configFileTextMutating(text) ||
 		mutatingScriptCallRe.MatchString(text) ||
 		oneLinerNamesMutatingCall(text) ||
-		scriptPositionalMethodMutating(text) ||
+		scriptPositionalMethodMutatingShallow(text) ||
 		httpieMutatingRe.MatchString(text)
 }
 
