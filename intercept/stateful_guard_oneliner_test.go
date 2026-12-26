@@ -360,3 +360,34 @@ func TestOneLinerScanBlankLinePrefixLinear(t *testing.T) {
 		t.Fatalf("oneLinerNamesMutatingCall(blank-line prefix) took %v, want linear scan", elapsed)
 	}
 }
+
+// TestOneLinerScanRepeatedNotesLinear pins the statement scan against
+// repeated printed notes: restarting the statement-start search from
+// offset 0 for every match is quadratic in the note count. Every note
+// here is printed documentation, so the scan must also stay a read.
+func TestOneLinerScanRepeatedNotesLinear(t *testing.T) {
+	text := strings.Repeat(`print "Net::HTTP::Post.new(1)";`, 16384)
+	start := time.Now()
+	if oneLinerNamesMutatingCall(text) {
+		t.Fatalf("oneLinerNamesMutatingCall(repeated notes) = true, want false")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("oneLinerNamesMutatingCall(repeated notes) took %v, want linear scan", elapsed)
+	}
+}
+
+// TestOneLinerScanFailedRegexLinear pins failed regex detection against
+// a Perl quote literal full of slash-bracket pairs: each slash can open
+// a regex whose character class never closes, so rescanning the suffix
+// after every failed lookahead is quadratic. The mutating request after
+// the literal must still classify as the call it is.
+func TestOneLinerScanFailedRegexLinear(t *testing.T) {
+	text := "print q{" + strings.Repeat("/[", 65536) + `}; HTTP::Request->new(POST => "https://target.lab.local/api")`
+	start := time.Now()
+	if !oneLinerNamesMutatingCall(text) {
+		t.Fatalf("oneLinerNamesMutatingCall(failed regex prefix) = false, want true")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("oneLinerNamesMutatingCall(failed regex prefix) took %v, want linear scan", elapsed)
+	}
+}

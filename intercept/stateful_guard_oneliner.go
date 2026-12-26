@@ -2,6 +2,7 @@ package intercept
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -34,11 +35,19 @@ var mutatingOneLinerRe = regexp.MustCompile(`(?i)(?:CURLOPT_POSTFIELDS\s*(?:,|=>
 // apostrophe in one literal and a real call after it, and Ruby's #{...}
 // interpolation is code that sits inside double quotes.
 func oneLinerNamesMutatingCall(text string) bool {
-	for _, loc := range mutatingOneLinerRe.FindAllStringIndex(text, -1) {
-		if oneLinerMatchIsPrinted(text, loc) {
+	locs := mutatingOneLinerRe.FindAllStringIndex(text, -1)
+	if len(locs) == 0 {
+		return false
+	}
+	// One statement index serves every match: restarting the
+	// statement-start search from offset 0 per match is quadratic on
+	// repeated notes.
+	idx := newStatementIndex(text)
+	for _, loc := range locs {
+		if oneLinerMatchIsPrinted(text, loc, idx) {
 			continue
 		}
-		if oneLinerMatchIsCode(text, loc) {
+		if oneLinerMatchIsCode(text, loc, idx) {
 			return true
 		}
 	}
@@ -52,8 +61,8 @@ func oneLinerNamesMutatingCall(text string) bool {
 // PHP statements end on ';' or a brace, not on a newline. Ruby interpolation is
 // the exception: a name inside #{...} is code, so an open interpolation makes
 // the match a call again.
-func oneLinerMatchIsPrinted(text string, loc []int) bool {
-	stmt := text[statementStartBefore(text, loc[0]):loc[0]]
+func oneLinerMatchIsPrinted(text string, loc []int, idx *statementIndex) bool {
+	stmt := text[idx.startBefore(loc[0]):loc[0]]
 	trimmed := strings.TrimLeft(stmt, " \t\r\n")
 	lower := strings.ToLower(trimmed)
 	if strings.HasPrefix(lower, "<?php") {
@@ -88,8 +97,10 @@ func oneLinerMatchIsPrinted(text string, loc []int) bool {
 	return strings.Count(rest, "#{") <= strings.Count(rest, "}")
 }
 
-// statementStartBefore returns the offset where the statement containing
-// text[:end] begins. A ';' or brace ends a statement only outside a string
+// statementIndex indexes the statement starts of one text, built in a
+// single scan and reused across every match in that text: restarting the
+// search from offset 0 for each match is quadratic on repeated notes.
+// A ';' or brace ends a statement only outside a string
 // literal: print("example; requests.request('POST', url)") is one printed
 // statement, and splitting at the semicolon inside the literal loses the
 // leading print and reads the documentation as a call. A newline ends a
@@ -105,11 +116,46 @@ func oneLinerMatchIsPrinted(text string, loc []int) bool {
 // that follows. A regex literal is skipped whole for the same reason:
 // a hash, quote or semicolon inside /.../ is regex text, so
 // puts(/ #;"/.source) ends at its own semicolon and the mutating call
-// after it is its own statement, not printed text.
-func statementStartBefore(text string, end int) int {
-	start := 0
+// after it is its own statement, not printed text. The pair // is one
+// operator (Python floor division, the Perl defined-or), never a regex
+// opener at its second slash: print(4 // 2); note = "/"; urlopen(...)
+// keeps its statement breaks, so the call is not read as printed text.
+type statementIndex struct {
+	text   string
+	starts []int
+	built  bool
+}
+
+func newStatementIndex(text string) *statementIndex {
+	return &statementIndex{text: text}
+}
+
+// startBefore returns the offset where the statement containing the
+// match at end begins: the last indexed start at or before end.
+func (idx *statementIndex) startBefore(end int) int {
+	if !idx.built {
+		idx.build()
+	}
+	i := sort.Search(len(idx.starts), func(i int) bool { return idx.starts[i] > end }) - 1
+	if i < 0 {
+		return 0
+	}
+	return idx.starts[i]
+}
+
+func (idx *statementIndex) build() {
+	idx.built = true
+	text := idx.text
+	end := len(text)
+	idx.starts = []int{0}
+	record := func(start int) {
+		if start > idx.starts[len(idx.starts)-1] {
+			idx.starts = append(idx.starts, start)
+		}
+	}
 	depth := 0
 	var open byte
+	cache := newRegexScanCache()
 	for i := 0; i < end; i++ {
 		b := text[i]
 		switch {
@@ -122,7 +168,11 @@ func statementStartBefore(text string, end int) int {
 		case b == '"' || b == '\'' || b == '`':
 			open = b
 		case b == '/':
-			if regexEnd, ok := regexLiteralEnd(text, i, end); ok {
+			if i+1 < end && text[i+1] == '/' {
+				// One operator token: consume both slashes so
+				// the second cannot open a regex.
+				i++
+			} else if regexEnd, ok := regexLiteralEnd(text, i, end, cache); ok {
 				i = regexEnd
 			}
 		case b == '#' && hashStartsComment(text, i):
@@ -139,7 +189,7 @@ func statementStartBefore(text string, end int) int {
 				depth--
 			}
 		case b == ';' || b == '{' || b == '}':
-			start = i + 1
+			record(i + 1)
 		case b == '\n' && depth == 0:
 			// Skip the whole whitespace run once: looking ahead
 			// from every newline rescans the remaining blank
@@ -160,12 +210,11 @@ func statementStartBefore(text string, end int) int {
 			}
 		runDone:
 			if j >= end || text[j] != '(' {
-				start = lastNewline + 1
+				record(lastNewline + 1)
 			}
 			i = j - 1
 		}
 	}
-	return start
 }
 
 // regexLiteralEnd reports whether the slash at text[i] opens a regex
@@ -179,36 +228,139 @@ func statementStartBefore(text string, end int) int {
 // regex that swallows the statements after it. The byte after the
 // closing slash and any modifiers must be one a regex can be followed
 // by, which keeps a path such as /etc/passwd from reading as a regex.
-func regexLiteralEnd(text string, i, end int) (int, bool) {
+func regexLiteralEnd(text string, i, end int, cache *regexScanCache) (int, bool) {
 	if i+1 >= end || text[i+1] == '/' || text[i+1] == '=' {
+		return 0, false
+	}
+	if i > 0 && text[i-1] == '/' {
+		// The second slash of // belongs to that operator, as in
+		// Python floor division. Callers consume the pair whole;
+		// this guards a scan that starts between the two slashes.
 		return 0, false
 	}
 	if !regexCanStartAt(text, i) {
 		return 0, false
 	}
-	inClass := false
-	for j := i + 1; j < end; j++ {
-		switch b := text[j]; {
-		case b == '\n':
-			return 0, false
-		case b == '\\':
-			j++
-		case inClass && b == ']' && j > i+1 && text[j-1] != '[' && !(text[j-1] == '^' && j > i+2 && text[j-2] == '['):
-			inClass = false
-		case !inClass && b == '[':
-			inClass = true
-		case !inClass && b == '/':
-			k := j + 1
-			for k < end && strings.IndexByte("imxounse", text[k]) >= 0 {
-				k++
-			}
-			if k < end && isIdentifierByte(text[k]) {
-				return 0, false
-			}
-			return j, true
+	j := cache.closingSlash(text, i+1, end)
+	if j < 0 {
+		return 0, false
+	}
+	k := j + 1
+	for k < end && strings.IndexByte("imxounse", text[k]) >= 0 {
+		k++
+	}
+	if k < end && isIdentifierByte(text[k]) {
+		return 0, false
+	}
+	return j, true
+}
+
+// regexScanCache memoises regex lookahead outcomes so failed detection
+// stays linear: a Perl quote literal full of slash-bracket pairs makes
+// every slash start a lookahead whose character class never closes, and
+// rescanning the suffix after each failure is quadratic. The lookahead
+// is a small state machine over the bytes after the opening slash
+// (inside a character class or not, with the class-open spellings [,
+// [^ and a bracket right after another bracket keeping a following ]
+// literal), so the closing slash, or the failure, reached from any
+// offset in any state is recorded once and reused by every later
+// lookahead that walks into the same offset and state. Each offset is
+// walked at most once per state, so total lookahead work is linear in
+// the text however many slashes fail.
+type regexScanCache struct {
+	closing map[int]int
+}
+
+const (
+	regexStateNormal = iota
+	regexStateInClass
+	regexStateAfterBracket
+	regexStateAfterCaret
+	regexStateCount
+)
+
+func newRegexScanCache() *regexScanCache {
+	return &regexScanCache{closing: make(map[int]int)}
+}
+
+// closingSlash returns the offset of the slash that closes a regex
+// whose body starts at pos, or -1 when the line ends first.
+func (c *regexScanCache) closingSlash(text string, pos, end int) int {
+	var path []int
+	state := regexStateNormal
+	result := -1
+	for j := pos; ; {
+		if j >= end {
+			result = -1
+			break
+		}
+		key := j*regexStateCount + state
+		if known, ok := c.closing[key]; ok {
+			result = known
+			break
+		}
+		path = append(path, key)
+		b := text[j]
+		if b == '\n' {
+			result = -1
+			break
+		}
+		if state == regexStateNormal && b == '/' {
+			result = j
+			break
+		}
+		j, state = regexScanStep(text, j, state)
+	}
+	for _, key := range path {
+		c.closing[key] = result
+	}
+	return result
+}
+
+// regexScanStep advances the lookahead past text[j] and returns the
+// next offset and state. A backslash escapes the next byte in every
+// state, and a ] right after [ or [^ is class text, not the close.
+func regexScanStep(text string, j, state int) (int, int) {
+	b := text[j]
+	if b == '\\' {
+		if state == regexStateAfterBracket || state == regexStateAfterCaret {
+			// The escaped byte is the first class member, so a
+			// later ] closes the class.
+			state = regexStateInClass
+		}
+		return j + 2, state
+	}
+	switch state {
+	case regexStateNormal:
+		if b == '[' {
+			return j + 1, regexStateAfterBracket
+		}
+	case regexStateInClass:
+		switch b {
+		case ']':
+			return j + 1, regexStateNormal
+		case '[':
+			return j + 1, regexStateAfterBracket
+		}
+	case regexStateAfterBracket:
+		switch b {
+		case '^':
+			return j + 1, regexStateAfterCaret
+		case '[':
+			// A ] right after this bracket is still literal.
+			return j + 1, regexStateAfterBracket
+		default:
+			return j + 1, regexStateInClass
+		}
+	case regexStateAfterCaret:
+		switch b {
+		case '[':
+			return j + 1, regexStateAfterBracket
+		default:
+			return j + 1, regexStateInClass
 		}
 	}
-	return 0, false
+	return j + 1, state
 }
 
 // regexCanStartAt reports whether a value is expected at text[i], so a
@@ -251,6 +403,7 @@ func blankRegexLiterals(s string) string {
 	}
 	out := []byte(s)
 	var open byte
+	cache := newRegexScanCache()
 	for i := 0; i < len(s); i++ {
 		b := s[i]
 		switch {
@@ -261,8 +414,12 @@ func blankRegexLiterals(s string) string {
 		case open != 0:
 		case b == '"' || b == '\'' || b == '`':
 			open = b
+		case b == '/' && i+1 < len(s) && s[i+1] == '/':
+			// The // operator, consumed whole so its second
+			// slash cannot open a regex here either.
+			i++
 		case b == '/':
-			if regexEnd, ok := regexLiteralEnd(s, i, len(s)); ok {
+			if regexEnd, ok := regexLiteralEnd(s, i, len(s), cache); ok {
 				for k := i; k <= regexEnd; k++ {
 					out[k] = ' '
 				}
@@ -330,12 +487,12 @@ func isIdentifierByte(b byte) bool {
 
 // oneLinerMatchIsCode reports whether one match of mutatingOneLinerRe is the
 // call shape and not a name in a sentence.
-func oneLinerMatchIsCode(text string, loc []int) bool {
+func oneLinerMatchIsCode(text string, loc []int, idx *statementIndex) bool {
 	match := strings.ToLower(text[loc[0]:loc[1]])
 	switch {
 	case strings.HasPrefix(match, "curlopt_"):
 		// A curl option is code when the statement hands it to curl_setopt.
-		stmt := text[statementStartBefore(text, loc[0]):loc[0]]
+		stmt := text[idx.startBefore(loc[0]):loc[0]]
 		return strings.Contains(strings.ToLower(stmt), "curl_setopt")
 	case strings.HasPrefix(match, "net::http::"):
 		// Net::HTTP::Post is a request class when a method is called on it;

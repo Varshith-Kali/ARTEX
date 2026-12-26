@@ -2,7 +2,9 @@ package intercept
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 )
 
 // TestClassifyHTTPActionScriptPositionalMethodMutations pins the mutation
@@ -108,6 +110,30 @@ func TestClassifyHTTPActionScriptPositionalMethodMutations(t *testing.T) {
 		// The continuation joins the lines, so it can also split the
 		// keyword itself.
 		{"python_urllib_urlopen_continuation_in_data_keyword", "python3 <<'EOF'\nimport urllib.request as u\nu.urlopen(\"https://target.lab.local/api\", da\\\nta=b\"a=1\")\nEOF", true},
+		// Floor division is one operator: the second slash of // must
+		// not open a regex that swallows the statement break and the
+		// quoted slash after it, leaving print as the statement start
+		// of the real urlopen call.
+		{"python_floor_division_then_urlopen_data", `python3 -c 'import urllib.request as u; print(4 // 2); note = "/"; u.urlopen("https://target.lab.local/api", data=b"x")'`, true},
+		// A bare Request is the library whose import binds the name
+		// last before the call. The later urllib import makes the
+		// two-identifier form a body-bearing POST even though neither
+		// argument name spells the urllib shape.
+		{"python_bare_request_later_urllib_import", "python3 <<'EOF'\nfrom requests import Request\nfrom urllib.request import Request\nfrom urllib.request import urlopen\nurlopen(Request(req_target, blob))\nEOF", true},
+		// The same pair in the other order binds the requests
+		// constructor, whose (method, url) form stays a read.
+		{"python_bare_request_later_requests_import", "python3 <<'EOF'\nfrom urllib.request import Request\nfrom requests import Request\nfrom urllib.request import urlopen\nurlopen(Request(req_target, blob))\nEOF", false},
+		// An import named in a comment or a string binds nothing, so
+		// it cannot override the real requests binding before it.
+		{"python_bare_request_comment_import_ignored", "python3 <<'EOF'\nfrom requests import Request\n# from urllib.request import Request\nfrom urllib.request import urlopen\nurlopen(Request(req_target, blob))\nEOF", false},
+		{"python_bare_request_string_import_ignored", "python3 <<'EOF'\nfrom requests import Request\nnote = \"from urllib.request import Request\"\nfrom urllib.request import urlopen\nurlopen(Request(req_target, blob))\nEOF", false},
+		// An import after the call does not bind the name at the call,
+		// so the argument-name heuristic decides and stays a read.
+		{"python_bare_request_import_after_call", "python3 <<'EOF'\nfrom urllib.request import urlopen\nurlopen(Request(req_target, blob))\nfrom urllib.request import Request\nEOF", false},
+		// The name can arrive in a longer import list, and a None
+		// second argument is still the no-body form.
+		{"python_bare_request_import_list", "python3 <<'EOF'\nfrom requests import Request\nfrom urllib.request import urlopen, Request\nurlopen(Request(req_target, blob))\nEOF", true},
+		{"python_bare_request_later_urllib_import_none", "python3 <<'EOF'\nfrom requests import Request\nfrom urllib.request import Request, urlopen\nurlopen(Request(req_target, None))\nEOF", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -144,5 +170,20 @@ func TestClassifyHTTPActionShellEscapedFallback(t *testing.T) {
 				t.Errorf("ClassifyHTTPAction(%q) mutating = %v, want %v (hosts %v)", tc.command, mutating, tc.wantMut, hosts)
 			}
 		})
+	}
+}
+
+// TestScriptPositionalScanRepeatedNotesLinear pins the statement scan
+// against repeated printed notes: restarting the statement-start search
+// from offset 0 for every match is quadratic in the note count. Every
+// note here is printed documentation, so the scan must also stay a read.
+func TestScriptPositionalScanRepeatedNotesLinear(t *testing.T) {
+	text := strings.Repeat(`print("example; Request(url, data=body)");`, 16384)
+	start := time.Now()
+	if scriptPositionalMethodMutating(text) {
+		t.Fatalf("scriptPositionalMethodMutating(repeated notes) = true, want false")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("scriptPositionalMethodMutating(repeated notes) took %v, want linear scan", elapsed)
 	}
 }

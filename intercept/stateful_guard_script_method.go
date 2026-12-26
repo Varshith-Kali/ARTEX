@@ -44,18 +44,22 @@ var (
 )
 
 func scriptPositionalMethodMutating(text string) bool {
+	// One statement index serves every match below: restarting the
+	// statement-start search from offset 0 per match is quadratic on
+	// repeated notes.
+	idx := newStatementIndex(text)
 	for _, re := range []*regexp.Regexp{
 		positionalRequestMethodRe,
 		perlArrowMutatingRe,
 		requestConstructorMethodRe,
 	} {
 		for _, loc := range re.FindAllStringIndex(text, -1) {
-			if !oneLinerMatchIsPrinted(text, loc) {
+			if !oneLinerMatchIsPrinted(text, loc, idx) {
 				return true
 			}
 		}
 	}
-	return requestConstructorBodyMutating(text) || urlopenBodyMutating(text)
+	return requestConstructorBodyMutating(text, idx) || urlopenBodyMutating(text, idx)
 }
 
 // scriptPositionalMethodMutatingShallow is scriptPositionalMethodMutating
@@ -111,9 +115,9 @@ func shellUnescapedQuotes(text string) string {
 // argument. The argument scan keeps a data= inside the quoted URL query
 // string from counting, which the flat regex this replaced could not
 // tell apart.
-func urlopenBodyMutating(text string) bool {
+func urlopenBodyMutating(text string, idx *statementIndex) bool {
 	for _, loc := range urlopenCallRe.FindAllStringIndex(text, -1) {
-		if oneLinerMatchIsPrinted(text, loc) {
+		if oneLinerMatchIsPrinted(text, loc, idx) {
 			continue
 		}
 		var positional []string
@@ -143,9 +147,16 @@ func urlopenBodyMutating(text string) bool {
 // scanned with nesting and quoted strings tracked, so a data= inside the
 // URL query string is not a body and a data= after a nested URL-building
 // call is not missed.
-func requestConstructorBodyMutating(text string) bool {
-	for _, loc := range requestConstructorCallRe.FindAllStringIndex(text, -1) {
-		if oneLinerMatchIsPrinted(text, loc) {
+func requestConstructorBodyMutating(text string, idx *statementIndex) bool {
+	locs := requestConstructorCallRe.FindAllStringIndex(text, -1)
+	if len(locs) == 0 {
+		return false
+	}
+	// The import bindings of a bare Request are read once for the
+	// whole text, not once per call.
+	bindings := bareRequestBindings(text)
+	for _, loc := range locs {
+		if oneLinerMatchIsPrinted(text, loc, idx) {
 			continue
 		}
 		args := splitCallArgs(text, loc[1]-1)
@@ -163,7 +174,7 @@ func requestConstructorBodyMutating(text string) bool {
 			}
 			positional = append(positional, trimmed)
 		}
-		if len(positional) >= 2 && positionalBodyMutating(text, loc[0], positional[0], positional[1]) {
+		if len(positional) >= 2 && positionalBodyMutating(text, loc[0], positional[0], positional[1], bindings) {
 			return true
 		}
 	}
@@ -312,12 +323,12 @@ func stripArgComments(arg string) string {
 // body. With no evidence either way, only names that spell the urllib
 // shape (a URL-like first argument and a body-like second) count, so an
 // unqualified Request(method, url) stays a read.
-func positionalBodyMutating(text string, callStart int, first, second string) bool {
+func positionalBodyMutating(text string, callStart int, first, second string, bindings []requestBinding) bool {
 	if isNoBodyValue(second) {
 		return false
 	}
 	qualifier := callQualifier(text, callStart)
-	switch constructorKind(text, qualifier) {
+	switch constructorKind(text, qualifier, callStart, bindings) {
 	case "urllib":
 		return true
 	case "requests":
@@ -359,7 +370,7 @@ func callQualifier(text string, callStart int) string {
 // its qualifier and the script's imports. It returns "urllib", "requests"
 // (requests and httpx share the (method, url) shape), or "" when the text
 // does not say.
-func constructorKind(text, qualifier string) string {
+func constructorKind(text, qualifier string, callStart int, bindings []requestBinding) string {
 	root := qualifier
 	if i := strings.IndexByte(root, '.'); i >= 0 {
 		root = root[:i]
@@ -382,20 +393,124 @@ func constructorKind(text, qualifier string) string {
 		}
 		return ""
 	}
-	// A bare Request is whichever library imported the name. If both did,
-	// the later import wins in Python and the text does not settle it
-	// here, so neither is credited.
-	urllib := strings.Contains(text, "from urllib.request import Request") ||
-		strings.Contains(text, "from urllib import Request")
-	requests := strings.Contains(text, "from requests import Request") ||
-		strings.Contains(text, "from httpx import Request")
-	switch {
-	case urllib && !requests:
-		return "urllib"
-	case requests && !urllib:
-		return "requests"
+	// A bare Request is whichever library imported the name last
+	// before the call: Python binds the name to the import that
+	// executes last, and the text order is that order here. With no
+	// binding before the call, the caller falls back to the
+	// argument-name heuristic.
+	kind := ""
+	for _, binding := range bindings {
+		if binding.pos >= callStart {
+			break
+		}
+		kind = binding.kind
 	}
-	return ""
+	return kind
+}
+
+// requestBinding is one from-import that binds the bare name Request,
+// at its offset in the text, with the library it binds it to.
+type requestBinding struct {
+	pos  int
+	kind string
+}
+
+var requestImportRe = regexp.MustCompile(`\bfrom\s+(urllib\.request|urllib|requests|httpx)\s+import\s+(\([^)]*\)|[^\n;]*)`)
+
+// bareRequestBindings lists, in text order, every import that binds the
+// bare name Request. Comments and string literals are blanked first, so
+// an import named in either binds nothing. The name can arrive anywhere
+// in an import list, including a parenthesised one, but an item that
+// aliases it to another name (Request as Other) does not bind Request.
+func bareRequestBindings(text string) []requestBinding {
+	blanked := blankCommentsAndStrings(text)
+	var bindings []requestBinding
+	for _, m := range requestImportRe.FindAllStringSubmatchIndex(blanked, -1) {
+		list := strings.Trim(blanked[m[4]:m[5]], "()")
+		binds := false
+		for _, item := range strings.Split(list, ",") {
+			fields := strings.Fields(item)
+			if len(fields) == 1 && fields[0] == "Request" {
+				binds = true
+			}
+			if len(fields) == 3 && fields[0] == "Request" && fields[1] == "as" && fields[2] == "Request" {
+				binds = true
+			}
+		}
+		if !binds {
+			continue
+		}
+		kind := "requests"
+		if strings.HasPrefix(blanked[m[2]:m[3]], "urllib") {
+			kind = "urllib"
+		}
+		bindings = append(bindings, requestBinding{pos: m[0], kind: kind})
+	}
+	return bindings
+}
+
+// blankCommentsAndStrings replaces hash comments and quoted strings,
+// including triple-quoted ones, with spaces at the same offsets, so a
+// scan of the result reads code only. Newlines stay, and a
+// backslash-newline continuation outside a literal is blanked too, so
+// an import split across lines still reads as one statement.
+func blankCommentsAndStrings(text string) string {
+	out := []byte(text)
+	var quote byte
+	triple := false
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		if quote != 0 {
+			if b != '\n' {
+				out[i] = ' '
+			}
+			switch {
+			case b == '\\' && i+1 < len(text):
+				i++
+				if text[i] != '\n' {
+					out[i] = ' '
+				}
+			case triple && b == quote && i+2 < len(text) && text[i+1] == quote && text[i+2] == quote:
+				out[i+1] = ' '
+				out[i+2] = ' '
+				i += 2
+				quote = 0
+				triple = false
+			case !triple && b == quote:
+				quote = 0
+			}
+			continue
+		}
+		switch b {
+		case '"', '\'', '`':
+			quote = b
+			out[i] = ' '
+			if i+2 < len(text) && text[i+1] == b && text[i+2] == b {
+				triple = true
+				out[i+1] = ' '
+				out[i+2] = ' '
+				i += 2
+			}
+		case '#':
+			for i < len(text) && text[i] != '\n' {
+				out[i] = ' '
+				i++
+			}
+			i--
+		case '\\':
+			if i+1 < len(text) && text[i+1] == '\n' {
+				out[i] = ' '
+				out[i+1] = ' '
+				i++
+			} else if i+2 < len(text) && text[i+1] == '\r' && text[i+2] == '\n' {
+				out[i] = ' '
+				out[i+1] = ' '
+				out[i+2] = ' '
+				i += 2
+			}
+		}
+	}
+	return string(out)
 }
 
 func aliasImported(text string, re *regexp.Regexp, name string) bool {
