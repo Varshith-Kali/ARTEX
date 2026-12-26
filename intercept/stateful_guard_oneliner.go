@@ -60,41 +60,88 @@ func oneLinerNamesMutatingCall(text string) bool {
 // URL or identifier that merely contains "echo" or "warn" is not a print, and
 // PHP statements end on ';' or a brace, not on a newline. Ruby interpolation is
 // the exception: a name inside #{...} is code, so an open interpolation makes
-// the match a call again.
+// the match a call again. A match inside a regex literal the index recorded
+// is documentation in plain regex body text and code inside the regex's own
+// #{...} interpolation, judged against the full regex extent: the prefix
+// before the match ends before the closing slash, so rescanning that prefix
+// alone cannot tell the two apart. The quote and interpolation state comes
+// from the index's incremental statement scan, shared across the matches of
+// one statement in order, so repeated matches in a single printed statement
+// never rescan its prefix.
 func oneLinerMatchIsPrinted(text string, loc []int, idx *statementIndex) bool {
-	stmt := text[idx.startBefore(loc[0]):loc[0]]
-	trimmed := strings.TrimLeft(stmt, " \t\r\n")
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "<?php") {
-		trimmed = strings.TrimLeft(trimmed[5:], " \t\r\n")
-		lower = strings.ToLower(trimmed)
+	scan := idx.scanTo(idx.startBefore(loc[0]), loc[0])
+	if !scan.hasKeyword {
+		return false
 	}
-	keyword := ""
-	for _, cand := range []string{"printf", "print", "echo", "puts", "say", "warn"} {
-		if strings.HasPrefix(lower, cand) {
-			keyword = cand
-			break
+	if span, ok := idx.regexSpanAt(loc[0]); ok {
+		return !regexMatchInInterpolation(text, span, loc[0])
+	}
+	quoted := scan.quoteCounts[0]%2 == 1 || scan.quoteCounts[1]%2 == 1 || scan.quoteCounts[2]%2 == 1
+	if !quoted || scan.open == 0 {
+		return false
+	}
+	return scan.interpOpen <= scan.interpClose
+}
+
+// regexMatchInInterpolation reports whether the match at matchStart sits
+// inside a #{...} interpolation of the regex literal span, where it is code
+// the interpreter runs, rather than in plain regex body text or in a string
+// inside an interpolation, where it is documentation. A hash inside a
+// character class or escaped is regex text and opens no interpolation.
+func regexMatchInInterpolation(text string, span [2]int, matchStart int) bool {
+	type frame struct {
+		kind  byte // 'i' for interpolation code, otherwise the quote byte
+		depth int  // brace depth inside an interpolation frame
+	}
+	var stack []frame
+	inClass := false
+	for i := span[0] + 1; i < matchStart; i++ {
+		b := text[i]
+		if len(stack) == 0 {
+			switch {
+			case b == '\\':
+				i++
+			case inClass:
+				if b == ']' {
+					inClass = false
+				}
+			case b == '[':
+				inClass = true
+			case b == '#' && i+1 < matchStart && text[i+1] == '{':
+				stack = append(stack, frame{kind: 'i', depth: 1})
+				i++
+			}
+			continue
+		}
+		top := &stack[len(stack)-1]
+		if top.kind != 'i' {
+			switch {
+			case b == '\\':
+				i++
+			case b == top.kind:
+				stack = stack[:len(stack)-1]
+			case top.kind == '"' && b == '#' && i+1 < matchStart && text[i+1] == '{':
+				stack = append(stack, frame{kind: 'i', depth: 1})
+				i++
+			}
+			continue
+		}
+		switch {
+		case b == '"' || b == '\'' || b == '`':
+			stack = append(stack, frame{kind: b})
+		case b == '#' && i+1 < matchStart && text[i+1] == '{':
+			stack = append(stack, frame{kind: 'i', depth: 1})
+			i++
+		case b == '{':
+			top.depth++
+		case b == '}':
+			top.depth--
+			if top.depth == 0 {
+				stack = stack[:len(stack)-1]
+			}
 		}
 	}
-	if keyword == "" {
-		return false
-	}
-	// A whole word: "printer" and "echoes" are identifiers, not the keyword.
-	if rest := lower[len(keyword):]; rest != "" && isIdentifierByte(rest[0]) {
-		return false
-	}
-	rest := blankRegexLiterals(trimmed[len(keyword):])
-	quoted := false
-	for _, q := range []string{"\"", "'", "`"} {
-		if strings.Count(rest, q)%2 == 1 {
-			quoted = true
-			break
-		}
-	}
-	if !quoted || !endsInsideLiteral(rest) {
-		return false
-	}
-	return strings.Count(rest, "#{") <= strings.Count(rest, "}")
+	return len(stack) > 0 && stack[len(stack)-1].kind == 'i'
 }
 
 // statementIndex indexes the statement starts of one text, built in a
@@ -123,7 +170,38 @@ func oneLinerMatchIsPrinted(text string, loc []int, idx *statementIndex) bool {
 type statementIndex struct {
 	text   string
 	starts []int
-	built  bool
+	// regexSpans records every regex literal the build scan skipped,
+	// as [start, end) offsets including both slashes, so the printed
+	// check judges a match against the full regex extent the build
+	// saw instead of rescanning the prefix before the match.
+	regexSpans [][2]int
+	built      bool
+	scan       *stmtScan
+}
+
+// stmtScan is the incremental scan state of one statement, advanced
+// across its matches in order: the leading print keyword is read once,
+// and the quote counts, open-literal state, interpolation counts and
+// curl_setopt sighting accumulate from the last match position instead
+// of rescanning the statement prefix for every match, which is
+// quadratic when one printed statement names the call shape repeatedly.
+// Bytes inside a recorded regex span are regex text: they feed only
+// the curl_setopt sighting, which reads the raw statement, and never
+// the quote or interpolation counts.
+type stmtScan struct {
+	start       int
+	hasKeyword  bool
+	keywordEnd  int
+	scannedTo   int
+	spanIdx     int
+	quoteCounts [3]int // double quote, single quote, backtick
+	open        byte
+	escapeNext  bool
+	interpOpen  int
+	interpClose int
+	prev        byte
+	curlSeen    bool
+	curlTail    string
 }
 
 func newStatementIndex(text string) *statementIndex {
@@ -141,6 +219,161 @@ func (idx *statementIndex) startBefore(end int) int {
 		return 0
 	}
 	return idx.starts[i]
+}
+
+// regexSpanAt returns the recorded regex span containing pos, if any.
+func (idx *statementIndex) regexSpanAt(pos int) ([2]int, bool) {
+	if !idx.built {
+		idx.build()
+	}
+	i := sort.Search(len(idx.regexSpans), func(i int) bool { return idx.regexSpans[i][0] > pos }) - 1
+	if i < 0 || pos >= idx.regexSpans[i][1] {
+		return [2]int{}, false
+	}
+	return idx.regexSpans[i], true
+}
+
+// scanTo returns the incremental scan state of the statement starting
+// at stmtStart, advanced to upto. Matches arrive in order within a
+// statement, so the state carries forward; a match in another statement
+// or behind the scanned position starts a fresh state, which keeps
+// every pass over the text linear however the callers interleave.
+func (idx *statementIndex) scanTo(stmtStart, upto int) *stmtScan {
+	if !idx.built {
+		idx.build()
+	}
+	scan := idx.scan
+	if scan == nil || scan.start != stmtStart || upto < scan.scannedTo {
+		scan = &stmtScan{start: stmtStart, scannedTo: stmtStart}
+		scan.readKeyword(idx.text)
+		scan.spanIdx = sort.Search(len(idx.regexSpans), func(i int) bool {
+			return idx.regexSpans[i][1] > stmtStart
+		})
+		idx.scan = scan
+	}
+	scan.advance(idx, upto)
+	return scan
+}
+
+// readKeyword records the print-style keyword beginning the statement,
+// if any: a whole word after optional whitespace and a PHP open tag.
+func (scan *stmtScan) readKeyword(text string) {
+	i := scan.start
+	skipSpace := func() {
+		for i < len(text) && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n') {
+			i++
+		}
+	}
+	skipSpace()
+	if i+5 <= len(text) && strings.EqualFold(text[i:i+5], "<?php") {
+		i += 5
+		skipSpace()
+	}
+	for _, cand := range []string{"printf", "print", "echo", "puts", "say", "warn"} {
+		if i+len(cand) > len(text) || !strings.EqualFold(text[i:i+len(cand)], cand) {
+			continue
+		}
+		// A whole word: "printer" and "echoes" are identifiers, not
+		// the keyword.
+		if rest := i + len(cand); rest < len(text) && isIdentifierByte(text[rest]) {
+			return
+		}
+		scan.hasKeyword = true
+		scan.keywordEnd = i + len(cand)
+		return
+	}
+}
+
+// advance moves the scan state forward to upto, one segment at a time:
+// a segment inside a recorded regex span feeds only the curl_setopt
+// sighting, a segment outside one also feeds the quote and
+// interpolation counts past the keyword.
+func (scan *stmtScan) advance(idx *statementIndex, upto int) {
+	text := idx.text
+	for scan.scannedTo < upto {
+		for scan.spanIdx < len(idx.regexSpans) && idx.regexSpans[scan.spanIdx][1] <= scan.scannedTo {
+			scan.spanIdx++
+		}
+		segEnd := upto
+		inRegex := false
+		if scan.spanIdx < len(idx.regexSpans) {
+			span := idx.regexSpans[scan.spanIdx]
+			switch {
+			case span[0] <= scan.scannedTo:
+				inRegex = true
+				if span[1] < segEnd {
+					segEnd = span[1]
+				}
+			case span[0] < segEnd:
+				segEnd = span[0]
+			}
+		}
+		scan.feedCurl(text[scan.scannedTo:segEnd])
+		if inRegex {
+			// Blanked regex text breaks an interpolation opener
+			// and consumes a pending escape, exactly as the
+			// spaces it replaces would.
+			scan.prev = ' '
+			scan.escapeNext = false
+		} else {
+			for i := scan.scannedTo; i < segEnd; i++ {
+				scan.feedByte(text[i], i)
+			}
+		}
+		scan.scannedTo = segEnd
+	}
+}
+
+// feedCurl records whether the raw statement text names curl_setopt,
+// searching each segment once with the previous segment's tail kept so
+// a name split across segments or matches is still seen.
+func (scan *stmtScan) feedCurl(segment string) {
+	if scan.curlSeen || segment == "" {
+		return
+	}
+	hay := scan.curlTail + strings.ToLower(segment)
+	if strings.Contains(hay, "curl_setopt") {
+		scan.curlSeen = true
+		scan.curlTail = ""
+		return
+	}
+	if len(hay) > len("curl_setopt")-1 {
+		hay = hay[len(hay)-(len("curl_setopt")-1):]
+	}
+	scan.curlTail = hay
+}
+
+// feedByte folds one byte outside a regex span into the quote and
+// interpolation counts. Only bytes past the keyword count: the keyword
+// itself carries no quote, and the counts describe the text after it.
+func (scan *stmtScan) feedByte(b byte, pos int) {
+	if scan.hasKeyword && pos >= scan.keywordEnd {
+		switch b {
+		case '"':
+			scan.quoteCounts[0]++
+		case '\'':
+			scan.quoteCounts[1]++
+		case '`':
+			scan.quoteCounts[2]++
+		}
+		if b == '{' && scan.prev == '#' {
+			scan.interpOpen++
+		}
+		if b == '}' {
+			scan.interpClose++
+		}
+		switch {
+		case scan.escapeNext:
+			scan.escapeNext = false
+		case scan.open != 0 && b == '\\':
+			scan.escapeNext = true
+		case scan.open == 0 && (b == '"' || b == '\'' || b == '`'):
+			scan.open = b
+		case b == scan.open:
+			scan.open = 0
+		}
+	}
+	scan.prev = b
 }
 
 func (idx *statementIndex) build() {
@@ -173,6 +406,7 @@ func (idx *statementIndex) build() {
 				// the second cannot open a regex.
 				i++
 			} else if regexEnd, ok := regexLiteralEnd(text, i, end, cache); ok {
+				idx.regexSpans = append(idx.regexSpans, [2]int{i, regexEnd + 1})
 				i = regexEnd
 			}
 		case b == '#' && hashStartsComment(text, i):
@@ -306,6 +540,18 @@ func (c *regexScanCache) closingSlash(text string, pos, end int) int {
 			break
 		}
 		if state == regexStateNormal && b == '/' {
+			if j+1 < end && text[j+1] == '/' {
+				// The pair // is one operator token, never a
+				// regex close followed by an opener: a URL
+				// slash pair inside a later string must not
+				// close a regex a division slash was mistaken
+				// for, swallowing the statement break and the
+				// print keyword between them. Skipping the
+				// pair leaves the identifier check after the
+				// next slash to reject the division reading.
+				j += 2
+				continue
+			}
 			result = j
 			break
 		}
@@ -393,43 +639,6 @@ func regexCanStartAt(text string, i int) bool {
 	return true
 }
 
-// blankRegexLiterals replaces each regex literal in s with spaces, so
-// the hash and quotes inside one are not read as a comment or a string
-// by the printed-literal check. Quoted strings are copied whole: a
-// slash inside one is text, not a regex opener.
-func blankRegexLiterals(s string) string {
-	if !strings.Contains(s, "/") {
-		return s
-	}
-	out := []byte(s)
-	var open byte
-	cache := newRegexScanCache()
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		switch {
-		case open != 0 && b == '\\':
-			i++
-		case open != 0 && b == open:
-			open = 0
-		case open != 0:
-		case b == '"' || b == '\'' || b == '`':
-			open = b
-		case b == '/' && i+1 < len(s) && s[i+1] == '/':
-			// The // operator, consumed whole so its second
-			// slash cannot open a regex here either.
-			i++
-		case b == '/':
-			if regexEnd, ok := regexLiteralEnd(s, i, len(s), cache); ok {
-				for k := i; k <= regexEnd; k++ {
-					out[k] = ' '
-				}
-				i = regexEnd
-			}
-		}
-	}
-	return string(out)
-}
-
 // hashStartsComment reports whether the hash at text[i] starts a comment
 // rather than sitting inside a word. Python, Ruby, Perl and PHP all run
 // a hash comment to the end of the line, but a hash inside a word is
@@ -457,28 +666,6 @@ func hashStartsComment(text string, i int) bool {
 	return false
 }
 
-// endsInsideLiteral reports whether a string literal is still open at the end of
-// s. A backslash inside a literal escapes the next byte, and a quote of another
-// kind is text there, so "a\"b" and 'a"b' are both closed. It does not know
-// regexes, heredocs or q(...), whose quotes can leave it open by mistake. The
-// caller therefore also counts the quotes, and takes the lease when either check
-// finds the literal closed.
-func endsInsideLiteral(s string) bool {
-	var open byte
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		switch {
-		case open == 0 && (b == '"' || b == '\'' || b == '`'):
-			open = b
-		case open != 0 && b == '\\':
-			i++
-		case b == open:
-			open = 0
-		}
-	}
-	return open != 0
-}
-
 // isIdentifierByte reports whether b can be part of an identifier, so a keyword
 // followed by one is a longer name rather than the keyword.
 func isIdentifierByte(b byte) bool {
@@ -491,9 +678,10 @@ func oneLinerMatchIsCode(text string, loc []int, idx *statementIndex) bool {
 	match := strings.ToLower(text[loc[0]:loc[1]])
 	switch {
 	case strings.HasPrefix(match, "curlopt_"):
-		// A curl option is code when the statement hands it to curl_setopt.
-		stmt := text[idx.startBefore(loc[0]):loc[0]]
-		return strings.Contains(strings.ToLower(stmt), "curl_setopt")
+		// A curl option is code when the statement hands it to
+		// curl_setopt, sighted incrementally by the statement scan
+		// the printed check already advanced to this match.
+		return idx.scanTo(idx.startBefore(loc[0]), loc[0]).curlSeen
 	case strings.HasPrefix(match, "net::http::"):
 		// Net::HTTP::Post is a request class when a method is called on it;
 		// a sentence or a puts line names it without one.

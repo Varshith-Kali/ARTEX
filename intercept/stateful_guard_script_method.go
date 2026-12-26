@@ -152,9 +152,12 @@ func requestConstructorBodyMutating(text string, idx *statementIndex) bool {
 	if len(locs) == 0 {
 		return false
 	}
-	// The import bindings of a bare Request are read once for the
-	// whole text, not once per call.
-	bindings := bareRequestBindings(text)
+	// The code-only text is computed once for the whole scan, not
+	// once per call: a commented or quoted import binds nothing, so
+	// the bare-Request bindings and the qualified alias lookups all
+	// read it, while argument values still parse from the original.
+	blanked := blankCommentsAndStrings(text)
+	bindings := bareRequestBindings(blanked)
 	for _, loc := range locs {
 		if oneLinerMatchIsPrinted(text, loc, idx) {
 			continue
@@ -174,7 +177,7 @@ func requestConstructorBodyMutating(text string, idx *statementIndex) bool {
 			}
 			positional = append(positional, trimmed)
 		}
-		if len(positional) >= 2 && positionalBodyMutating(text, loc[0], positional[0], positional[1], bindings) {
+		if len(positional) >= 2 && positionalBodyMutating(text, blanked, loc[0], positional[0], positional[1], bindings) {
 			return true
 		}
 	}
@@ -323,12 +326,12 @@ func stripArgComments(arg string) string {
 // body. With no evidence either way, only names that spell the urllib
 // shape (a URL-like first argument and a body-like second) count, so an
 // unqualified Request(method, url) stays a read.
-func positionalBodyMutating(text string, callStart int, first, second string, bindings []requestBinding) bool {
+func positionalBodyMutating(text, blanked string, callStart int, first, second string, bindings []requestBinding) bool {
 	if isNoBodyValue(second) {
 		return false
 	}
 	qualifier := callQualifier(text, callStart)
-	switch constructorKind(text, qualifier, callStart, bindings) {
+	switch constructorKind(blanked, qualifier, callStart, bindings) {
 	case "urllib":
 		return true
 	case "requests":
@@ -369,8 +372,10 @@ func callQualifier(text string, callStart int) string {
 // constructorKind decides which library a Request call belongs to from
 // its qualifier and the script's imports. It returns "urllib", "requests"
 // (requests and httpx share the (method, url) shape), or "" when the text
-// does not say.
-func constructorKind(text, qualifier string, callStart int, bindings []requestBinding) string {
+// does not say. The text it reads is the comment- and string-blanked
+// code, so an import named in either binds nothing and cannot override
+// a real alias.
+func constructorKind(blanked, qualifier string, callStart int, bindings []requestBinding) string {
 	root := qualifier
 	if i := strings.IndexByte(root, '.'); i >= 0 {
 		root = root[:i]
@@ -382,22 +387,24 @@ func constructorKind(text, qualifier string, callStart int, bindings []requestBi
 		return "requests"
 	}
 	if qualifier != "" {
-		if aliasImported(text, urllibAliasRe, root) {
+		if aliasImported(blanked, urllibAliasRe, root) {
 			return "urllib"
 		}
-		if aliasImported(text, requestsAliasRe, root) {
+		if aliasImported(blanked, requestsAliasRe, root) {
 			return "requests"
 		}
-		if qualifier == "request" && strings.Contains(text, "from urllib import request") {
+		if qualifier == "request" && strings.Contains(blanked, "from urllib import request") {
 			return "urllib"
 		}
 		return ""
 	}
 	// A bare Request is whichever library imported the name last
-	// before the call: Python binds the name to the import that
-	// executes last, and the text order is that order here. With no
-	// binding before the call, the caller falls back to the
-	// argument-name heuristic.
+	// before the call at module level in straight-line code: Python
+	// binds the name to the import that executes last, and the text
+	// order is that order here. Bindings from another scope or under
+	// a condition never reach this list, so they cannot suppress a
+	// body the module-level binding carries. With no binding before
+	// the call, the caller falls back to the argument-name heuristic.
 	kind := ""
 	for _, binding := range bindings {
 		if binding.pos >= callStart {
@@ -417,15 +424,22 @@ type requestBinding struct {
 
 var requestImportRe = regexp.MustCompile(`\bfrom\s+(urllib\.request|urllib|requests|httpx)\s+import\s+(\([^)]*\)|[^\n;]*)`)
 
-// bareRequestBindings lists, in text order, every import that binds the
-// bare name Request. Comments and string literals are blanked first, so
-// an import named in either binds nothing. The name can arrive anywhere
-// in an import list, including a parenthesised one, but an item that
+// bareRequestBindings lists, in text order, every module-level
+// straight-line import that binds the bare name Request. The text is
+// already comment- and string-blanked, so an import named in either
+// binds nothing. An import in another scope (inside a function or
+// class) or under a condition or try that may not execute is left
+// out: its binding does not govern a module-level call, and letting
+// the latest such import win would suppress a urllib body the
+// module-level binding carries. The name can arrive anywhere in an
+// import list, including a parenthesised one, but an item that
 // aliases it to another name (Request as Other) does not bind Request.
-func bareRequestBindings(text string) []requestBinding {
-	blanked := blankCommentsAndStrings(text)
+func bareRequestBindings(blanked string) []requestBinding {
 	var bindings []requestBinding
 	for _, m := range requestImportRe.FindAllStringSubmatchIndex(blanked, -1) {
+		if !importIsModuleLevel(blanked, m[0]) {
+			continue
+		}
 		list := strings.Trim(blanked[m[4]:m[5]], "()")
 		binds := false
 		for _, item := range strings.Split(list, ",") {
@@ -447,6 +461,25 @@ func bareRequestBindings(text string) []requestBinding {
 		bindings = append(bindings, requestBinding{pos: m[0], kind: kind})
 	}
 	return bindings
+}
+
+// importIsModuleLevel reports whether the import at pos in blanked
+// code runs unconditionally at module level: it begins its line at
+// column zero, or follows a semicolon on a line carrying no compound
+// header. An indented import belongs to the block above it, and one
+// after a colon on its line is that header's suite, as in
+// "if False: from requests import Request"; neither rebinds the
+// module-level name. A colon from a dict or slice before a semicolon
+// also fails the check, which only drops evidence and leaves the
+// argument-name heuristic to decide.
+func importIsModuleLevel(blanked string, pos int) bool {
+	lineStart := strings.LastIndexByte(blanked[:pos], '\n') + 1
+	prefix := blanked[lineStart:pos]
+	if prefix == "" {
+		return true
+	}
+	trimmed := strings.TrimSpace(prefix)
+	return strings.HasSuffix(trimmed, ";") && !strings.Contains(trimmed, ":")
 }
 
 // blankCommentsAndStrings replaces hash comments and quoted strings,

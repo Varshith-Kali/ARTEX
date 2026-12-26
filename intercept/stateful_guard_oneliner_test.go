@@ -318,6 +318,24 @@ func TestClassifyHTTPActionLanguageOneLinerMutations(t *testing.T) {
 			wantHosts: nil,
 		},
 		{
+			// Interpolation inside a regex literal is code, not regex
+			// text: the POST built inside #{...} is sent even though
+			// the statement starts with puts and the regex body holds
+			// a brace and a quote before the interpolation.
+			name:      "ruby_regex_interpolation_post",
+			command:   "ruby <<'EOF'\nputs /}\"#{h.request(Net::HTTP::Post.new(u.request_uri)).code}/\nEOF",
+			wantMut:   true,
+			wantHosts: nil,
+		},
+		{
+			// The same class named in plain regex body text is
+			// documentation: no interpolation makes it a call.
+			name:      "ruby_regex_body_post_documentation",
+			command:   "ruby <<'EOF'\nputs /Net::HTTP::Post/\nEOF",
+			wantMut:   false,
+			wantHosts: nil,
+		},
+		{
 			// No HTTP client in the one-liner: nothing to lease, and a bare host
 			// name is not a declared target.
 			name:      "php_no_http",
@@ -373,6 +391,22 @@ func TestOneLinerScanRepeatedNotesLinear(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("oneLinerNamesMutatingCall(repeated notes) took %v, want linear scan", elapsed)
+	}
+}
+
+// TestOneLinerScanSingleStatementLinear pins the printed check against
+// many matches inside one printed statement: rescanning the statement
+// prefix for every match is quadratic in the match count, even though
+// the statement index already found the start once. Every match here
+// is printed documentation, so the scan must stay a read.
+func TestOneLinerScanSingleStatementLinear(t *testing.T) {
+	text := `puts "` + strings.Repeat(`Net::HTTP::Post.new(1); `, 16384) + `"`
+	start := time.Now()
+	if oneLinerNamesMutatingCall(text) {
+		t.Fatalf("oneLinerNamesMutatingCall(single printed statement) = true, want false")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("oneLinerNamesMutatingCall(single printed statement) took %v, want linear scan", elapsed)
 	}
 }
 

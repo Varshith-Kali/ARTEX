@@ -134,6 +134,28 @@ func TestClassifyHTTPActionScriptPositionalMethodMutations(t *testing.T) {
 		// second argument is still the no-body form.
 		{"python_bare_request_import_list", "python3 <<'EOF'\nfrom requests import Request\nfrom urllib.request import urlopen, Request\nurlopen(Request(req_target, blob))\nEOF", true},
 		{"python_bare_request_later_urllib_import_none", "python3 <<'EOF'\nfrom requests import Request\nfrom urllib.request import Request, urlopen\nurlopen(Request(req_target, None))\nEOF", false},
+		// A division slash must not be reinterpreted as a regex opener
+		// by a later URL slash: the printed constructor after it is
+		// documentation, and the statement break before print stands.
+		{"python_division_then_printed_request", "python3 <<'EOF'\nmatch = 4; match / +2; print(\"Request('https://target.lab.local/api', data=b'x')\")\nEOF", false},
+		// The same division before a real body-bearing call stays a
+		// mutation: keeping the statement break must not hide it.
+		{"python_division_then_urlopen_data", "python3 <<'EOF'\nimport urllib.request as u\nmatch = 4; match / +2; u.urlopen(\"https://target.lab.local/api\", data=b\"x\")\nEOF", true},
+		// A commented or quoted urllib alias binds nothing, so it
+		// cannot override the real requests alias: the GET form of
+		// the requests constructor stays a read.
+		{"python_commented_urllib_alias_ignored", "python3 <<'EOF'\nimport requests as r\n# import urllib.request as r\nr.Request(\"GET\", \"https://target.lab.local/api\")\nEOF", false},
+		{"python_quoted_urllib_alias_ignored", "python3 <<'EOF'\nimport requests as r\nnote = \"import urllib.request as r\"\nr.Request(\"GET\", \"https://target.lab.local/api\")\nEOF", false},
+		{"python_commented_from_urllib_import_ignored", "python3 <<'EOF'\nimport requests as request\n# from urllib import request\nrequest.Request(\"GET\", \"https://target.lab.local/api\")\nEOF", false},
+		// A real urllib alias still decides the constructor shape:
+		// its second positional argument is a body.
+		{"python_real_urllib_alias_positional_body", "python3 <<'EOF'\nimport urllib.request as r\nr.Request(req_target, blob)\nEOF", true},
+		// An import in another scope or under a condition that may
+		// not execute does not rebind the module-level name, so it
+		// cannot suppress the urllib body the module import built.
+		{"python_function_local_requests_import_ignored", "python3 <<'EOF'\nfrom urllib.request import Request, urlopen\n\ndef unused():\n    from requests import Request\n\nurlopen(Request(\"https://target.lab.local/api\", b\"x\"))\nEOF", true},
+		{"python_conditional_requests_import_ignored", "python3 <<'EOF'\nfrom urllib.request import Request, urlopen\nif False:\n    from requests import Request\nurlopen(Request(\"https://target.lab.local/api\", b\"x\"))\nEOF", true},
+		{"python_same_line_conditional_requests_import_ignored", "python3 <<'EOF'\nfrom urllib.request import Request, urlopen\nif False: from requests import Request\nurlopen(Request(\"https://target.lab.local/api\", b\"x\"))\nEOF", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -185,5 +207,21 @@ func TestScriptPositionalScanRepeatedNotesLinear(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("scriptPositionalMethodMutating(repeated notes) took %v, want linear scan", elapsed)
+	}
+}
+
+// TestScriptPositionalScanSingleStatementLinear pins the printed check
+// against many matches inside one printed statement: rescanning the
+// statement prefix for every match is quadratic in the match count,
+// even though the statement index already found the start once. Every
+// match here is printed documentation, so the scan must stay a read.
+func TestScriptPositionalScanSingleStatementLinear(t *testing.T) {
+	text := `print("` + strings.Repeat(`Request(url, data=body); `, 16384) + `")`
+	start := time.Now()
+	if scriptPositionalMethodMutating(text) {
+		t.Fatalf("scriptPositionalMethodMutating(single printed statement) = true, want false")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("scriptPositionalMethodMutating(single printed statement) took %v, want linear scan", elapsed)
 	}
 }
