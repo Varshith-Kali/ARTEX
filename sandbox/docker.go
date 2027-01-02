@@ -1464,8 +1464,11 @@ func (b *DockerBackend) reclaimNameHolder(ctx context.Context, name string, spec
 		// foreign container that took the name in the meantime).
 		return "", errReclaimName
 	}
+	// The holder's labels decide ownership but are never copied into the
+	// error: callers log it, and a foreign container's label values are
+	// not this runner's to disclose.
 	if holderLabels[LabelManagedBy] != ManagedByRunner {
-		return "", fmt.Errorf("%w (labels %v)", errForeignNameHolder, holderLabels)
+		return "", fmt.Errorf("%w (holder of %s)", errForeignNameHolder, name)
 	}
 	// A runner-managed holder for a different task or component belongs to
 	// that task: refuse to remove it under this name. A spec without labels,
@@ -1477,7 +1480,7 @@ func (b *DockerBackend) reclaimNameHolder(ctx context.Context, name string, spec
 	}
 	for k, v := range specLabels {
 		if holderLabels[k] != v {
-			return "", fmt.Errorf("%w (labels %v)", errForeignNameHolder, holderLabels)
+			return "", fmt.Errorf("%w (holder of %s)", errForeignNameHolder, name)
 		}
 	}
 	if holderID == "" {
@@ -1538,7 +1541,10 @@ func (b *DockerBackend) removeOwnedContainer(ctx context.Context, name, taskID, 
 	if holderLabels[LabelManagedBy] != ManagedByRunner ||
 		holderLabels[LabelTask] != taskID ||
 		holderLabels[LabelComponent] != component {
-		return fmt.Errorf("%w (holder of %s has labels %v)", errForeignNameHolder, name, holderLabels)
+		// No holder labels in the error: the worker and proxy paths log
+		// it verbatim, and a foreign container's label values are not
+		// this runner's to disclose.
+		return fmt.Errorf("%w (holder of %s)", errForeignNameHolder, name)
 	}
 	if holderID == "" {
 		return fmt.Errorf("%w (holder of %s has no ID to remove)", errForeignNameHolder, name)

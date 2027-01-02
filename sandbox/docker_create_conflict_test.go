@@ -546,3 +546,60 @@ func TestRemoveOwnedContainerRefusesHolderWithoutID(t *testing.T) {
 		t.Fatalf("holder without ID must never be removed, got removes %v", fake.removes)
 	}
 }
+
+// TestForeignHolderErrorOmitsHolderLabels: refusing a foreign name holder
+// must not copy that container's labels into the returned error, since the
+// worker and proxy paths log the error verbatim and a foreign container's
+// label values are not this runner's to disclose. Ownership is still
+// decided from the labels, and the holder is still never removed.
+func TestForeignHolderErrorOmitsHolderLabels(t *testing.T) {
+	const secretKey = "example.com/foreign-secret-key"
+	const secretValue = "foreign-secret-value-2767"
+	assertClean := func(t *testing.T, err error, fake *fakeDockerConflict) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("foreign holder was accepted")
+		}
+		if strings.Contains(err.Error(), secretKey) || strings.Contains(err.Error(), secretValue) {
+			t.Fatalf("foreign holder error copies holder labels: %v", err)
+		}
+		if len(fake.removes) != 0 {
+			t.Fatalf("foreign holder must never be removed, got removes %v", fake.removes)
+		}
+	}
+
+	t.Run("removeOwnedContainer", func(t *testing.T) {
+		fake := &fakeDockerConflict{holder: &holderSpec{
+			id:     "foreign-worker-id",
+			labels: labels{secretKey: secretValue},
+		}}
+		b := newConflictBackend(t, fake)
+		err := b.removeOwnedContainer(context.Background(), "artex-worker-t1", "t1", ComponentWorker)
+		assertClean(t, err, fake)
+	})
+
+	t.Run("create unmanaged holder", func(t *testing.T) {
+		fake := &fakeDockerConflict{createAfter: 1, holder: &holderSpec{
+			id:     "foreign-proxy-id",
+			labels: labels{secretKey: secretValue},
+		}}
+		b := newConflictBackend(t, fake)
+		_, err := b.createContainer(context.Background(), "artex-egress-t1", conflictSpec("t1"))
+		assertClean(t, err, fake)
+	})
+
+	t.Run("create other task holder", func(t *testing.T) {
+		fake := &fakeDockerConflict{createAfter: 1, holder: &holderSpec{
+			id: "other-task-proxy-id",
+			labels: labels{
+				LabelTask:      "t2",
+				LabelComponent: ComponentProxy,
+				LabelManagedBy: ManagedByRunner,
+				secretKey:      secretValue,
+			},
+		}}
+		b := newConflictBackend(t, fake)
+		_, err := b.createContainer(context.Background(), "artex-egress-t1", conflictSpec("t1"))
+		assertClean(t, err, fake)
+	})
+}
