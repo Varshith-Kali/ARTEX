@@ -74,6 +74,30 @@ func TestClassifyCredentialScanners(t *testing.T) {
 		// still belongs to the same invocation.
 		{`python3 -c 'import subprocess; subprocess.run(["hydra", "-l", "admin", "-P", "pass.txt", "example.com", "ssh"]), print("--help")'`, "", true},
 		{`python3 -c 'import subprocess; subprocess.run(["hydra", "-l", "admin"] + ["-P", "pass.txt", "example.com", "ssh"]), print("--help")'`, "", true},
+		// Ordinary argument values are not option names: an output
+		// file called aff and an output value spelled method do
+		// not turn the mode on. Option prefixed forms still do.
+		{`katana -u https://example.com -o aff`, "example.com", false},
+		{`dalfox url https://example.com --output method`, "example.com", false},
+		{`dalfox url https://example.com -XGET`, "example.com", false},
+		{`dalfox url https://example.com -X GET`, "example.com", false},
+		// A method attached to its option as an expansion is only
+		// known at run time, so it fails closed instead of reading
+		// the target URL as the method value. The split form does
+		// the same.
+		{`dalfox url -X"$METHOD" https://example.com`, "example.com", true},
+		{`dalfox url --method"$METHOD" https://example.com`, "example.com", true},
+		{`dalfox url -X "$METHOD" https://example.com`, "example.com", true},
+		// An executable lookup inside the argv list does not end
+		// the group when it closes: the body flag after it still
+		// belongs to the invocation, for curl, HTTPie, and hydra.
+		// A literal after the list itself closes stays outside.
+		{`python3 -c 'import subprocess, shutil; subprocess.run([shutil.which("curl"), "-d", "a=1", "https://example.com"])'`, "example.com", true},
+		{`python3 -c 'import subprocess, shutil; subprocess.run([shutil.which("http"), "https://example.com", "q=test"])'`, "example.com", true},
+		{`python3 -c 'import subprocess, shutil; subprocess.run([shutil.which("hydra"), "-l", "admin", "-P", "pass.txt", "example.com", "ssh"]), print("--help")'`, "", true},
+		{`python3 -c 'import subprocess; subprocess.run([tools["curl"], "-d", "a=1", "https://example.com"])'`, "example.com", true},
+		{`python3 -c 'import subprocess, shutil; subprocess.run((shutil.which("curl"), "-d", "a=1", "https://example.com"))'`, "example.com", true},
+		{`ncrack https://example.com,cl=1`, "example.com", true},
 	}
 	for _, tc := range cases {
 		hosts, mut := ClassifyHTTPAction("Bash", json.RawMessage(`{}`), tc.command, "")
@@ -99,6 +123,7 @@ func TestClassifyCredentialScanners(t *testing.T) {
 		{`ncrack -iL targets.txt -p 22`, "targets.txt"},
 		{`ncrack -oN results.txt -p 22 example.com`, "results.txt"},
 		{`ncrack -p 22 ssh://example.com,cl=1`, "example.com,cl=1"},
+		{`ncrack https://example.com,cl=1`, "example.com,cl=1"},
 		{`hydra -l admin -P pass.txt -M hosts.txt ftps`, "ftps"},
 		{`hydra -l admin -P pass.txt -Mhosts.txt smb2`, "smb2"},
 		{`hydra -l admin -P pass.txt -vM hosts.txt ftps`, "ftps"},

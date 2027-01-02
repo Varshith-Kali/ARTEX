@@ -2242,6 +2242,114 @@ func isCommandWrapperName(prog string) bool {
 	return ok
 }
 
+// scriptArgvInitialDepth counts the brackets already open around the
+// first literal of an argv group, measured from the argv container
+// itself: in subprocess.run([shutil.which("curl"), "-d", ...]) the
+// lookup call sits inside the argv list, so the depth starts at one
+// and its closing parenthesis brings the depth back to zero instead
+// of ending the group. The container is the innermost list, tuple,
+// or dict opener around the literal; a subscript (tools["curl"]) or
+// a call (shutil.which(...)) inside it is not the container. With no
+// container opener, the outermost open bracket is the argv call, so
+// exec(shutil.which("curl"), "-d", ...) starts at one as well, while
+// a plain exec("curl", "-d", ...) starts at zero and the call close
+// still ends the group. Brackets inside earlier string literals do
+// not count. This is a shallow scan: brackets in comments or regex
+// text before the literal can miscount, which only shifts where the
+// group ends.
+func scriptArgvInitialDepth(payload string, spans []scriptLiteralSpan, first int) int {
+	type opener struct {
+		bracket   byte
+		container bool
+	}
+	var stack []opener
+	prev := byte(0) // last significant byte before the scan point, '"' after a literal
+	prevWord := ""  // identifier ending at prev, when prev is an identifier byte
+	spanIdx := 0
+	end := spans[first].start
+	for i := 0; i < end; {
+		if spanIdx < first && i == spans[spanIdx].start {
+			i = spans[spanIdx].end
+			spanIdx++
+			prev, prevWord = '"', ""
+			continue
+		}
+		c := payload[i]
+		i++
+		switch {
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			continue
+		case c == '(' || c == '[' || c == '{':
+			// A bracket after a value is a call or a subscript
+			// (which(...), tools[...]); after an operator, a
+			// comma, another opener, or a keyword it opens a
+			// list, tuple, or dict container.
+			container := c == '{' || !scriptValueByte(prev) || scriptContainerKeyword(prevWord)
+			stack = append(stack, opener{c, container})
+			prev, prevWord = c, ""
+		case c == ')' || c == ']' || c == '}':
+			want := byte('(')
+			if c == ']' {
+				want = '['
+			} else if c == '}' {
+				want = '{'
+			}
+			for j := len(stack) - 1; j >= 0; j-- {
+				if stack[j].bracket == want {
+					stack = stack[:j]
+					break
+				}
+			}
+			prev, prevWord = c, ""
+		case scriptIdentByte(c):
+			start := i - 1
+			for i < end && scriptIdentByte(payload[i]) {
+				i++
+			}
+			prevWord = payload[start:i]
+			prev = payload[i-1]
+		default:
+			prev, prevWord = c, ""
+		}
+	}
+	for j := len(stack) - 1; j >= 0; j-- {
+		if stack[j].container {
+			return len(stack) - j - 1
+		}
+	}
+	if len(stack) > 0 {
+		return len(stack) - 1
+	}
+	return 0
+}
+
+// scriptValueByte reports whether a bracket right after this byte is
+// a call or subscript on the value before it, rather than a new list
+// or tuple. A zero byte (nothing before it) opens a container.
+func scriptValueByte(c byte) bool {
+	return scriptIdentByte(c) || c == ')' || c == ']' || c == '}' || c == '"'
+}
+
+func scriptIdentByte(c byte) bool {
+	return c == '_' || c == '$' ||
+		'0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' ||
+		c >= 0x80
+}
+
+// scriptContainerKeyword reports whether an identifier before a
+// bracket is a keyword that introduces an expression, so the bracket
+// opens a container (return [which("curl"), ...]) instead of calling
+// or subscripting a value of that name.
+func scriptContainerKeyword(word string) bool {
+	switch word {
+	case "return", "yield", "await", "not", "and", "or", "in", "is",
+		"if", "elif", "while", "for", "assert", "del", "lambda",
+		"case", "typeof", "void", "delete", "new":
+		return true
+	}
+	return false
+}
+
 // scriptArgvGroupClosed reports whether the text between two script
 // literals closes the argv list or call the group started in, so the
 // next literal belongs to a later expression on the same line and
@@ -2250,7 +2358,11 @@ func isCommandWrapperName(prog string) bool {
 // --help would trigger the help exception and read the attempt as
 // read-only. Brackets opened between literals (a nested call or a
 // subscript such as methods[0]) are tracked in depth, so only a
-// closer with no opener since the group started ends it. A list or
+// closer with no opener since the group started ends it. Depth
+// starts at the brackets already open around the first literal
+// inside its argv container (see scriptArgvInitialDepth), so the
+// closer of an executable lookup such as shutil.which("curl") does
+// not end the group before the body flag that follows it. A list or
 // tuple concatenation (["hydra", ...] + ["-P", ...]) reopens the
 // group instead of ending it.
 func scriptArgvGroupClosed(between string, depth *int) bool {
@@ -2333,7 +2445,7 @@ func scriptPayloadMatchesMutatingHTTP(prog, payload string, depth int, budget *r
 		}
 		group := []callWord{{Value: first, Literal: true}}
 		rawParts := []string{first}
-		bracketDepth := 0
+		bracketDepth := scriptArgvInitialDepth(payload, spans, i)
 		for j := i + 1; j < len(spans); j++ {
 			between := payload[spans[j-1].end:spans[j].start]
 			if strings.ContainsAny(between, ";\n|&") {
@@ -4162,7 +4274,16 @@ func extractHostsFromText(text string, addHost func(string)) {
 	}
 	for _, raw := range scriptURLRe.FindAllString(text, 16) {
 		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
-			addHost(u.Hostname())
+			// A hostname never carries a comma. One here is a
+			// per-target option suffix glued to the target
+			// (ncrack https://example.com,cl=1), which the
+			// scanner parser strips before reading its host;
+			// keep the same host here instead of adding the
+			// suffixed spelling as a second destination.
+			host, _, _ := strings.Cut(u.Hostname(), ",")
+			if host != "" {
+				addHost(host)
+			}
 		}
 	}
 }

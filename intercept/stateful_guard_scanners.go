@@ -242,6 +242,12 @@ func scannerModeMutating(prog string, rest []callWord) bool {
 	for i := 0; i < len(rest); i++ {
 		w := rest[i]
 		tok := wordPrefix(w)
+		// Only an option word names a mode. An ordinary argument
+		// value spelled like one (an output file called aff, an
+		// output value spelled method) is just a value.
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			continue
+		}
 		name, val, hasVal := strings.Cut(strings.TrimLeft(tok, "-"), "=")
 		switch prog {
 		case "katana":
@@ -269,7 +275,18 @@ func scannerModeMutating(prog string, rest []callWord) bool {
 				// set while the method only exists at run
 				// time, so it fails closed.
 				value, known := val, hasVal && !httpieWordUnknown(w)
-				if tok == "-X" || name == "method" && !hasVal {
+				// The separate value word is consumed only
+				// when the option word is exactly the bare
+				// option. An expansion attached to it
+				// (-X"$METHOD", --method"$METHOD") is the
+				// method value itself, and wordPrefix stops
+				// at the option letters, so consuming the
+				// next word would read the target URL as a
+				// known read-only method. The attached
+				// value stays unknown and fails closed. A
+				// literal attached value (-XGET) keeps its
+				// reading below.
+				if (tok == "-X" || name == "method" && !hasVal) && !httpieWordUnknown(w) {
 					if i+1 < len(rest) {
 						value, known = rest[i+1].Value, !httpieWordUnknown(rest[i+1])
 						i++
